@@ -1,0 +1,41 @@
+name: willhaben-bot
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/20 5-23 * * *"   # UTC = lokal 06:00-00:40, Ruhezeit 01-06 Uhr
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Bot-Durchlauf
+        run: python willhaben_bot.py --once
+        env:
+          TZ: Europe/Vienna
+          WH_TG_TOKEN: ${{ secrets.WH_TG_TOKEN }}
+      - name: state zurueckspeichern
+        run: |
+          git config user.name "willhaben-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add state.json
+          if git diff --cached --quiet; then
+            echo "state unveraendert - kein Push"
+          else
+            git commit -m "state update [skip ci]"
+            git push
+          fi
