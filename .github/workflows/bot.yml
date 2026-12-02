@@ -3,20 +3,20 @@ name: willhaben-bot
 on:
   workflow_dispatch:
   schedule:
-    - cron: "11,31,51 5-23 * * *"   # alle 20 Min, Minute versetzt (GitHub verwirft :00-Lastlast gern)
-    - cron: "7 5-23 * * *"          # Sicherheitsnetz: stuendlicher Pflicht-Check
+    - cron: "11,31,51 5-23 * * *"   # Rettungsleine: falls GitHub-Cron doch mal feuert
+    - cron: "7 5-23 * * *"
 
 permissions:
   contents: write
 
 concurrency:
   group: bot
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -40,3 +40,25 @@ jobs:
             git commit -m "state update [skip ci]"
             git push
           fi
+      - name: Kettenstart - naechster Lauf in ~20 Minuten
+        env:
+          PAT: ${{ secrets.GH_DISPATCH_TOKEN }}
+        run: |
+          SLEEP=1140
+          echo "warte $SLEEP Sekunden, dann naechster Lauf..."
+          sleep $SLEEP
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $PAT" \
+              "https://api.github.com/repos/blaiseshimwe7-ui/willhaben-bot/actions/workflows/bot.yml/dispatches" \
+              -d '{"ref":"main"}')
+            echo "Dispatch-Versuch $i: HTTP $code"
+            if [ "$code" = "204" ]; then
+              echo "Kette fortgesetzt"
+              exit 0
+            fi
+            sleep 60
+          done
+          echo "WARNUNG: Kette konnte nicht fortgesetzt werden"
+          exit 0
