@@ -3,7 +3,8 @@ name: willhaben-bot
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/20 5-23 * * *"   # UTC = lokal 06:00-00:40, Ruhezeit 01-06 Uhr
+    - cron: "11,31,51 5-23 * * *"   # alle 20 Min, Minute versetzt (GitHub verwirft :00-Lastlast gern)
+    - cron: "7 5-23 * * *"          # Sicherheitsnetz: stuendlicher Pflicht-Check
 
 permissions:
   contents: write
