@@ -1,630 +1,382 @@
-#!/usr/bin/env python3
-"""
-Willhaben Gratis-Moebel Watcher -> Telegram
-
-Pollt eine oder mehrere Willhaben-Suchen, erkennt neue Anzeigen
-und schickt sie per Telegram.
-
-Schonender Betrieb:
-  - stabile Browser-Identitaet pro Installation (UA wird in state.json gemerkt)
-  - vollstaendiger Header-Satz inkl. Sec-Fetch und Referer
-  - Warmup auf der Startseite, danach Cookie-Wiederverwendung
-  - randomisierte Wartezeiten zwischen Abrufen und Durchlaeufen
-  - harte Obergrenze an Abrufen pro Stunde
-  - Ruhezeiten in der Nacht
-  - Erkennung von Sperren (403/429/Captcha) mit exponentiellem Backoff
-
-Benutzung:
-    python willhaben_bot.py --get-chat-id
-    python willhaben_bot.py --test-telegram
-    python willhaben_bot.py --once -v
-    python willhaben_bot.py
-"""
-from __future__ import annotations
-
+"""Willhaben-Bot: lokale Kaufangebote mit passenden österreichischen Angeboten vergleichen."""
 import argparse
+import hashlib
+import html
 import json
-import logging
 import os
-import random
 import re
 import sys
 import time
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator
+from urllib.parse import urljoin
 
 import requests
+from pricing import (DAY, MARKET, NOISE, calc, classify, clean, evidence,
+                     fingerprint, listing_url, norm, price, settings)
 
-BASE = "https://www.willhaben.at"
-HERE = Path(__file__).resolve().parent
-CONFIG_PATH = Path(os.environ.get("WH_CONFIG", HERE / "config.json"))
-STATE_PATH = Path(os.environ.get("WH_STATE", HERE / "state.json"))
+HERE=Path(__file__).resolve().parent
+CONFIG_PATH=Path(os.environ.get("WH_CONFIG",HERE/"config.json"))
+STATE_PATH=Path(os.environ.get("WH_STATE",HERE/"state.json"))
+DATA=re.compile(r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>',re.S|re.I)
+FURNITURE=re.compile(r'\b(?:\w*(?:moebel\w*|kommode\w*|schraenke|schrank\w*|regal\w*|tisch|tische|sessel\w*|stuhl\w*|stuehle|hocker\w*|sofa\w*|couch\w*|bett|betten|matratze\w*|garnitur\w*|sideboard\w*|wohnwand|vitrine\w*|anrichte|sitzbank|nachtkaestchen|nachtkasten|polsterbank|kleiderstaender|schuhablage|schuhbank|wandschrank|schlafzimmer|garderobe|einbaukueche|buecherwand|fernsehbank|lowboard|highboard|buerostuehle|servierwagen|holzbank|bettgestell)|lattenrost|esstisch\w*|wohnzimmer\w*|bankerl|kuechenzeile|fauteuil|ottomane|schreibtisch\w*|kallax|billy|pax)\b')
+UNSUITABLE=re.compile(r'\b(?:attrappe|verpackung|leerkarton|schachtel|nur ovp|karton ohne|leere box|nachbau|kopie|fake|ersatz\w*|demo geraet|teiletraeger|tausch\w*|dummy|miete|reparatur\w*|ticket\w*|gutschein\w*|ankauf|abbo|abo|verleih|ratenzahlung|gesucht|preisvorschlag|bestausgebot|bestgebot|angebot machen|abloese|auf anfrage|versandkosten|medikamente|munitio\w*|gewehr\w*|hund|katze|kater|tiervermittlung|vogel|pferd|lebend\w*|zigarette\w*|gebrauchte reifen|wahlweise)\b')
+DAMAGE=re.compile(r'\b(?:ohne (?:akku|funktion|zubehoer|controller|display|netzteil|ladegeraet)|nur (?:controller|das spiel|die box|die anleitung|das gehaeuse|als ersatzteil)|simlock|icloud gesperrt|nicht (?:mehr )?(?:funktions\w+|einsatzbereit|komplett|intakt)|funktionsstoerung|beschaedigt\w*|beschadigt|sprung|bruch|bastler\w*|fehlt|fehlen|modchip|banned|akku schwach|schaden|schaden am|bricht|sturz|totalausfall|pro stueck|einzelpreis|preis je|ab preis|je teil|mehrere zur auswahl|gesperrt|keine garantie auf funktion)\b')
+ACCESSORY=re.compile(r'\b(?:fuer|kompatibel|huelle\w*|panzer\w*|tasche\w*|schutz\w*|cover|case|dock|staender|ladegeraet|kabel|ersatz\w*|display|zubehoer|etui|adapter|silikon\w*|folie|ovp ohne|leer\w*|controller\w*|joycon\w*|joy con|spiel\w*|game\w*|halter\w*|teil\w*|konvolut|bundle|pack|sammlung|ohne)\b')
+COLOURS=set('schwarz weiss black white rot red blau blue gold gruen silber silver pink rose midnight grey grau graphite space gray purple gelb green violett'.split())
 
-FREE_WORDS = ("verschenk", "gratis", "kostenlos", "umsonst", "zu vergeben", "gratis abzugeben")
+def stamp(key):
+    return hashlib.blake2b(str(key).encode(),digest_size=12).hexdigest()
 
-# Realistische, aktuelle Desktop-Browser. Pro Installation wird EINER
-# ausgewuerfelt und in state.json gemerkt - ein echter Browser wechselt
-# seinen User-Agent nicht bei jedem Aufruf, Rotation wirkt verdaechtiger.
-USER_AGENTS = [
-    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-     "Chrome/131.0.0.0 Safari/537.36",
-     '"Google Chrome";v="131", "Chromium";v="131", "Not?A_Brand";v="24"', '"Windows"'),
-    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-     "Chrome/130.0.0.0 Safari/537.36",
-     '"Google Chrome";v="130", "Chromium";v="130", "Not?A_Brand";v="24"', '"Windows"'),
-    ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
-     "Chrome/131.0.0.0 Safari/537.36",
-     '"Google Chrome";v="131", "Chromium";v="131", "Not?A_Brand";v="24"', '"macOS"'),
-    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
-     None, None),
-]
-
-BLOCK_MARKERS = (
-    "datadome", "captcha-delivery", "geo.captcha", "zugriff verweigert",
-    "access denied", "unusual traffic", "are you a human", "cf-browser-verification",
-    "request unsuccessful", "incapsula",
-)
-
-DEFAULT_CONFIG: dict[str, Any] = {
-    "telegram_bot_token": "",
-    "telegram_chat_id": "",
-
-    # --- Takt und Schonung ---
-    "check_interval_minutes": 20,
-    "jitter_percent": 35,
-    "min_seconds_between_requests": 8,
-    "max_seconds_between_requests": 25,
-    "max_requests_per_hour": 30,
-    "quiet_hours": [1, 6],
-    "notify_on_block": True,
-
-    # --- Filter ---
-    "only_free": True,
-    "max_price": 0,
-    "notify_on_first_run": False,
-    "max_messages_per_cycle": 15,
-    "keywords_include": [],
-    "keywords_exclude": [],
-    "searches": [],
-}
-
-log = logging.getLogger("willhaben")
-
-
-# ---------------------------------------------------------------- config / state
-
-def load_config() -> dict[str, Any]:
-    if not CONFIG_PATH.exists():
-        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2, ensure_ascii=False), "utf-8")
-        print(f"Config angelegt: {CONFIG_PATH}\nBitte Token, Chat-ID und Suchen eintragen.")
-        sys.exit(1)
-    cfg = dict(DEFAULT_CONFIG)
-    cfg.update(json.loads(CONFIG_PATH.read_text("utf-8-sig")))
-    cfg["telegram_bot_token"] = os.environ.get("WH_TG_TOKEN", cfg["telegram_bot_token"])
-    cfg["telegram_chat_id"] = os.environ.get("WH_TG_CHAT", cfg["telegram_chat_id"])
-    if not cfg["searches"]:
-        print("Keine Suchen in der Config. Bitte 'searches' fuellen.")
-        sys.exit(1)
-    return cfg
-
-
-def load_state() -> dict[str, Any]:
-    if STATE_PATH.exists():
-        try:
-            data = json.loads(STATE_PATH.read_text("utf-8-sig"))
-            return {
-                "seen": dict(data.get("seen", {})),
-                "meta": dict(data.get("meta", {})),
-            }
-        except Exception:
-            log.warning("state.json unlesbar, starte mit leerem Zustand")
-    return {"seen": {}, "meta": {}}
-
-
-def save_state(state: dict[str, Any]) -> None:
-    cutoff = time.time() - 30 * 86400
-    state["seen"] = {k: v for k, v in state["seen"].items() if v >= cutoff}
-    tmp = STATE_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=0), "utf-8")
-    tmp.replace(STATE_PATH)
-
-
-# ---------------------------------------------------------------- parsing
-
-NEXT_DATA_RE = re.compile(r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S | re.I)
-LINK_RE = re.compile(r'href="(/iad/[^"?#]*?/d/[^"?#]*?-(\d{6,}))[/"]', re.I)
-
-
-def _attrs(ad: dict) -> dict[str, Any]:
-    raw = ad.get("attributes")
-    if isinstance(raw, dict):
-        raw = raw.get("attribute")
-    out: dict[str, Any] = {}
-    if isinstance(raw, list):
-        for item in raw:
-            if not isinstance(item, dict) or "name" not in item:
-                continue
-            vals = item.get("values", item.get("value"))
-            if isinstance(vals, list):
-                out[item["name"]] = vals[0] if len(vals) == 1 else vals
-            else:
-                out[item["name"]] = vals
-    return out
-
-
-def _first_str(*cands: Any) -> str:
-    for c in cands:
-        if isinstance(c, str) and c.strip():
-            return c.strip()
-        if isinstance(c, list) and c and isinstance(c[0], str):
-            return c[0].strip()
-    return ""
-
-
-def _parse_price(*cands: Any) -> float | None:
-    for c in cands:
-        if c is None:
-            continue
-        if isinstance(c, (int, float)):
-            return float(c)
-        if isinstance(c, list):
-            c = c[0] if c else None
-        if not isinstance(c, str):
-            continue
-        s = c.strip()
-        if not s:
-            continue
-        if any(w in s.lower() for w in FREE_WORDS):
-            return 0.0
-        s = re.sub(r"[^\d,.\-]", "", s.replace("€", "").replace("EUR", ""))
-        if not s:
-            continue
-        if "," in s and "." in s:
-            s = s.replace(".", "").replace(",", ".")
-        else:
-            s = s.replace(",", ".")
-        try:
-            return float(s)
-        except ValueError:
-            continue
-    return None
-
-
-def _build_location(postcode: str, place: str, state: str) -> str:
-    parts: list[str] = []
-    for bit in (postcode, place, state):
-        bit = (bit or "").strip(" ,")
-        if not bit or any(bit in kept for kept in parts):
-            continue
-        parts = [kept for kept in parts if kept not in bit]
-        parts.append(bit)
-    return ", ".join(parts)
-
-
-def normalize(ad: dict) -> dict[str, Any] | None:
-    a = _attrs(ad)
-    ad_id = ad.get("id") or a.get("AD_ID")
-    if ad_id is None:
+def compact_key(title,body):
+    """Produce a strict comparison key, a public search phrase and a priority."""
+    t=norm(title)
+    t=re.sub(r'(\d+) *(gb|tb|cm|mm)\b',r'\1\2',t)
+    t=re.sub(r'\bplay *station *([345])\b',r'ps\1',t)
+    t=re.sub(r'\bps ([345])\b',r'ps\1',t)
+    t=re.sub(r'\biphone(\d+)',r'iphone \1',t)
+    words=[w for w in t.split() if w not in NOISE|COLOURS]
+    s=' '.join(words)
+    if re.search(r'\b(?:pfandhaus|ankauf verkauf|keine funktion|kann nicht|nicht einschaltbar|akku defekt|preis je|nicht dabei|teilweise defekt|nachbau|reserviert|wird als defekt|nur noch zubehoer|sperre|nicht mehr laden|nur noch als)\b',body):
         return None
-    ad_id = str(ad_id)
-    if not ad_id.isdigit() or len(ad_id) < 5:
+    if ACCESSORY.search(t):
         return None
-    title = _first_str(ad.get("description"), a.get("HEADING"), ad.get("heading"), ad.get("title"))
-    if not title:
-        return None
-    price = _parse_price(a.get("PRICE"), a.get("PRICE_FOR_DISPLAY"), ad.get("price"))
-    seo = _first_str(a.get("SEO_URL"), ad.get("seoUrl"))
-    if seo:
-        url = seo if seo.startswith("http") else f"{BASE}/iad/{seo.lstrip('/')}"
-    else:
-        url = f"{BASE}/iad/object?adId={ad_id}"
-    return {
-        "id": ad_id,
-        "title": title,
-        "price": price,
-        "url": url,
-        "location": _build_location(
-            _first_str(a.get("POSTCODE")),
-            _first_str(a.get("LOCATION"), a.get("DISTRICT")),
-            _first_str(a.get("STATE")),
-        ),
-        "published": _first_str(a.get("PUBLISHED_String"), a.get("PUBLISHED")),
-    }
-
-
-def walk_ads(node: Any, depth: int = 0) -> Iterator[dict]:
-    if depth > 14:
-        return
-    if isinstance(node, dict):
-        if "id" in node and ("attributes" in node or "description" in node or "seoUrl" in node):
-            n = normalize(node)
-            if n:
-                yield n
-                return
-        for v in node.values():
-            yield from walk_ads(v, depth + 1)
-    elif isinstance(node, list):
-        for v in node:
-            yield from walk_ads(v, depth + 1)
-
-
-def ads_from_html(text: str) -> list[dict]:
-    out, seen = [], set()
-    for path, ad_id in LINK_RE.findall(text):
-        if ad_id in seen:
-            continue
-        seen.add(ad_id)
-        slug = path.rsplit("/", 1)[-1]
-        title = re.sub(r"-\d{6,}$", "", slug).replace("-", " ").strip().capitalize()
-        out.append({"id": ad_id, "title": title or f"Anzeige {ad_id}", "price": None,
-                    "url": BASE + path, "location": "", "published": ""})
-    return out
-
-
-def extract_ads(text: str) -> list[dict]:
-    m = NEXT_DATA_RE.search(text)
-    if m:
-        try:
-            ads = {a["id"]: a for a in walk_ads(json.loads(m.group(1)))}
-            if ads:
-                return list(ads.values())
-        except json.JSONDecodeError as e:
-            log.warning("__NEXT_DATA__ nicht parsebar: %s", e)
-    log.info("Fallback auf HTML-Link-Parsing")
-    return ads_from_html(text)
-
-
-# ---------------------------------------------------------------- filtering
-
-def is_free(ad: dict, cfg: dict) -> bool:
-    if not cfg["only_free"]:
-        return True
-    if ad["price"] is not None:
-        return ad["price"] <= float(cfg["max_price"])
-    return any(w in ad["title"].lower() for w in FREE_WORDS)
-
-
-def matches_keywords(ad: dict, cfg: dict) -> bool:
-    title = ad["title"].lower()
-    if any(k.lower() in title for k in cfg.get("keywords_exclude") or []):
-        return False
-    incl = [k.lower() for k in cfg.get("keywords_include") or []]
-    return not incl or any(k in title for k in incl)
-
-
-# ---------------------------------------------------------------- telegram
-
-def tg_call(cfg: dict, method: str, **params) -> Any:
-    token = cfg["telegram_bot_token"]
-    if not token:
-        raise RuntimeError("telegram_bot_token fehlt in der Config")
-    r = requests.post(f"https://api.telegram.org/bot{token}/{method}", json=params, timeout=30)
-    data = r.json()
-    if not data.get("ok"):
-        raise RuntimeError(f"Telegram {method}: {data.get('description')}")
-    return data["result"]
-
-
-def esc(s: str) -> str:
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-def send(cfg: dict, text: str) -> None:
-    tg_call(cfg, "sendMessage", chat_id=cfg["telegram_chat_id"], text=text,
-            parse_mode="HTML", disable_web_page_preview=False)
-
-
-def format_ad(ad: dict, search_name: str) -> str:
-    if ad["price"] == 0:
-        price = "GRATIS"
-    elif ad["price"] is None:
-        price = "Preis unbekannt"
-    else:
-        price = f"{ad['price']:.0f} EUR"
-    lines = [f"<b>{esc(ad['title'])}</b>", price]
-    if ad["location"]:
-        lines.append(f"Ort: {esc(ad['location'])}")
-    if ad["published"]:
-        lines.append(f"Online: {esc(ad['published'])}")
-    lines.append(f'<a href="{esc(ad["url"])}">Anzeige oeffnen</a>')
-    lines.append(f"<i>{esc(search_name)}</i>")
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------- fetcher
-
-class Blocked(Exception):
-    """Willhaben hat den Abruf abgewiesen."""
-
-
-class Fetcher:
-    """Abrufe mit Browser-Identitaet, Ratenbegrenzung und Backoff."""
-
-    BACKOFF_STEPS = [5 * 60, 20 * 60, 60 * 60, 3 * 3600, 6 * 3600]
-
-    def __init__(self, cfg: dict, state: dict) -> None:
-        self.cfg = cfg
-        self.meta = state["meta"]
-        self.session = requests.Session()
-        self.request_times: list[float] = []
-        self.warm = False
-
-        idx = self.meta.get("ua_index")
-        if not isinstance(idx, int) or not 0 <= idx < len(USER_AGENTS):
-            idx = random.randrange(len(USER_AGENTS))
-            self.meta["ua_index"] = idx
-        self.ua, self.ch_ua, self.ch_platform = USER_AGENTS[idx]
-        log.debug("Browser-Identitaet: %s", self.ua[:60])
-
-    # -- Zustand der Sperre -------------------------------------------------
-    @property
-    def blocked_until(self) -> float:
-        return float(self.meta.get("blocked_until", 0) or 0)
-
-    @property
-    def strikes(self) -> int:
-        return int(self.meta.get("strikes", 0) or 0)
-
-    def note_block(self, retry_after: float | None = None) -> float:
-        strikes = min(self.strikes + 1, len(self.BACKOFF_STEPS))
-        wait = retry_after if retry_after else self.BACKOFF_STEPS[strikes - 1]
-        wait *= random.uniform(1.0, 1.25)
-        self.meta["strikes"] = strikes
-        self.meta["blocked_until"] = time.time() + wait
-        log.error("Abruf abgewiesen (Strike %d). Pause fuer %.0f Minuten.", strikes, wait / 60)
-        return wait
-
-    def note_success(self) -> None:
-        if self.strikes:
-            log.info("Abruf wieder erfolgreich, Strikes zurueckgesetzt")
-        self.meta["strikes"] = 0
-        self.meta["blocked_until"] = 0
-
-    # -- Begrenzungen -------------------------------------------------------
-    def in_quiet_hours(self) -> bool:
-        qh = self.cfg.get("quiet_hours") or []
-        if len(qh) != 2:
-            return False
-        start, end = int(qh[0]), int(qh[1])
-        h = datetime.now().hour
-        return start <= h < end if start <= end else (h >= start or h < end)
-
-    def _respect_hourly_cap(self) -> None:
-        cap = int(self.cfg["max_requests_per_hour"])
-        now = time.time()
-        self.request_times = [t for t in self.request_times if now - t < 3600]
-        if len(self.request_times) >= cap:
-            wait = 3600 - (now - self.request_times[0]) + 5
-            log.warning("Stundenlimit (%d Abrufe) erreicht, warte %.0f Minuten", cap, wait / 60)
-            time.sleep(wait)
-            self.request_times = [t for t in self.request_times if time.time() - t < 3600]
-
-    def _pause_between_requests(self) -> None:
-        lo = float(self.cfg["min_seconds_between_requests"])
-        hi = float(self.cfg["max_seconds_between_requests"])
-        if hi > lo:
-            time.sleep(random.uniform(lo, hi))
-
-    # -- Header -------------------------------------------------------------
-    def _headers(self, referer: str | None) -> dict[str, str]:
-        h = {
-            "User-Agent": self.ua,
-            "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
-                       "image/avif,image/webp,*/*;q=0.8"),
-            "Accept-Language": "de-AT,de;q=0.9,en-US;q=0.5,en;q=0.4",
-            "Accept-Encoding": "gzip, deflate, br",
-            "Upgrade-Insecure-Requests": "1",
-            "Sec-Fetch-Dest": "document",
-            "Sec-Fetch-Mode": "navigate",
-            "Sec-Fetch-Site": "same-origin" if referer else "none",
-            "Sec-Fetch-User": "?1",
-            "Connection": "keep-alive",
-        }
-        if self.ch_ua:
-            h["sec-ch-ua"] = self.ch_ua
-            h["sec-ch-ua-mobile"] = "?0"
-            h["sec-ch-ua-platform"] = self.ch_platform or '"Windows"'
-        if referer:
-            h["Referer"] = referer
-        return h
-
-    # -- Abruf --------------------------------------------------------------
-    def _looks_blocked(self, text: str) -> bool:
-        head = text[:4000].lower()
-        return any(m in head for m in BLOCK_MARKERS)
-
-    def _get(self, url: str, referer: str | None) -> str:
-        self._respect_hourly_cap()
-        self.request_times.append(time.time())
-        r = self.session.get(url, headers=self._headers(referer), timeout=30)
-
-        if r.status_code in (403, 429, 503):
-            ra = r.headers.get("Retry-After")
-            self.note_block(float(ra) if ra and ra.isdigit() else None)
-            raise Blocked(f"HTTP {r.status_code}")
-        if r.status_code != 200:
-            raise RuntimeError(f"HTTP {r.status_code}")
-        if self._looks_blocked(r.text):
-            self.note_block()
-            raise Blocked("Bot-Pruefseite statt Inhalt")
-
-        self.note_success()
-        return r.text
-
-    def warmup(self) -> None:
-        """Einmal die Startseite holen, damit die Session echte Cookies hat."""
-        if self.warm:
-            return
-        try:
-            self._get(BASE + "/", None)
-            log.debug("Warmup ok, %d Cookies", len(self.session.cookies))
-        except Blocked:
-            raise
-        except Exception as e:
-            log.warning("Warmup fehlgeschlagen (nicht kritisch): %s", e)
-        self.warm = True
-        self._pause_between_requests()
-
-    def fetch_search(self, url: str) -> str | None:
-        self.warmup()
-        self._pause_between_requests()
-        try:
-            return self._get(url, BASE + "/")
-        except Blocked:
-            raise
-        except requests.RequestException as e:
-            log.error("Netzwerkfehler: %s", e)
+    if re.search(r'\b(?:iphone|galaxy|smartphone|handy)\b',t):
+        if re.search(r'\b(?:handyvertrag|icloud sperre|akku unter|face id geht nicht|face id defekt)\b',body):
             return None
-        except Exception as e:
-            log.error("Abruf fehlgeschlagen: %s", e)
+        m=re.fullmatch(r'(?:apple )?iphone (1[1-7]|[678])(?: (pro max|pro|plus|mini|e))?(?: (\d+(?:gb|tb)))?',s)
+        if m:
+            variant='iphone '+m[1]+(' '+m[2] if m[2] else '')
+            caps=set(re.findall(r'\b(\d+) *(gb|tb)\b',body+' '+t))
+            if not m[3] and len(caps)!=1:
+                return None
+            memory=m[3] or ''.join(next(iter(caps)))
+            return variant+' '+memory,variant,7
+        if 'iphone' in t:
             return None
+    if 'switch' in words:
+        s=' '.join(w for w in words if w not in ('konsole','nintendo','32gb','64gb','256gb','modell'))
+        if not re.fullmatch(r'switch(?: (?:lite|oled|2|v1|v2))?',s):
+            return None
+        if re.search(r'\b(?:nur tablet|nur bildschirm|ohne station|ohne joy|ohne dock|kein dock|ohne ladekabel|ohne kabel|drift|nur konsole|ohne spiel|ohne ovp und zubehoer)\b',body):
+            return None
+        if (re.search(r'\b(?:ladestation|ladekabel|dock|konsole|switch) (?:allein|einzeln|separat)|\b(?:switch )?(?:ladestation|ersatzakku|ladekabel|ringfit|datentraeger|spielepaket|transporttasche|schutzhülle|halterung)\b',body)
+                or re.search(r'\b(?:\d+ spiele|spielesammlung|kein netzteil|sticks (?:kann|funktionieren nicht)|akku haelt nicht|ohne station|display defekt)\b',body)):
+            return None
+        if not re.search(r'\b(?:switch|konsole|nintendo|joycons?|joy cons?|oled)\b',body):
+            return None
+        if s=='switch' and re.search(r'\bswitch (?:oled|lite|2)\b',body):
+            return None
+        return s,'Nintendo '+s,7
+    if re.search(r'\bps[345]\b',t):
+        s=' '.join(w for w in words if w not in ('konsole','edition','sony','version'))
+        if not re.fullmatch(r'ps[345](?: (?:pro|slim|digital|disc|laufwerk|[0-9]+gb|[0-9]+tb|fat)){0,4}',s):
+            return None
+        if s=='ps5' and re.search(r'\b(?:digital|disc|slim|pro|laufwerk)\b',body):
+            return None
+        return ' '.join(sorted(s.split())),s,6
+    if 'lego' in words:
+        ids=re.findall(r'\b\d{4,6}\b',t)
+        if len(ids)!=1 or re.search(r'\b(?:minifigur\w*|anleitung|ohne figuren|ohne minifiguren|nur box|ersatzteil\w*|fehlend\w*|fanmodell|moc)\b',body+' '+t):
+            return None
+        return 'lego '+ids[0],'LEGO '+ids[0],6
+    if 'sony' in words and re.search(r'\b(?:alpha *|a *)6[0-9]{3}\b',t):
+        m=re.fullmatch(r'sony (?:alpha *|a *)(6[0-9]{3})(?: (?:body|gehaeuse|kamera))?',s)
+        if not m or re.search(r'\b(?:objektiv dabei|mit objektiv|kit objektiv|inkl objektiv|inklusive objektiv|inkl linse)\b',body):
+            return None
+        return 'sony a'+m[1]+' body','Sony '+m[1],6
+    if re.search(r'\b(?:airpods|rolex|louis vuitton|gucci|moncler|supreme)\b',s):
+        return None
+    key=fingerprint(title)
+    if not key or not 1<=len(words)<=12:
+        return None
+    model=bool(re.search(r'\b(?:[a-z]{1,9}\d{2,}[a-z0-9]*|\d{2,}[a-z]{1,3}\d{1,})\b',s))
+    rated=bool(re.search(r'\b(?:jbl|sonos|garmin|bose|nintendo|steam deck|xbox|festool|makita|kitchenaid|gopro|nikon|canon|sony|lego|thermomix|dyson|samsung|thinkpad|weber|bosch|apple|ipad|lenovo|dji|nvidia|fuji\w*|olympus|pioneer|korg|yamaha|sennheiser|kindle|jura|delonghi|schneidebrett|staub|zwilling|wacom|smeg|stihl|wii|yamaha|deuter)\b',s))
+    if not model and not rated and not re.search(r'\d',s):
+        return None
+    if len(words)==1 and not model:
+        return None
+    if rated and not model and not re.search(r'\d',s) and len(words)<3 and s not in ('nintendo wii','steam deck','xbox one','xbox series'):
+        return None
+    phrase=' '.join(words[:5])
+    return key,phrase,5 if model and rated else 4 if rated else 3 if model else 1
 
-
-# ---------------------------------------------------------------- main loop
-
-def run_cycle(cfg: dict, state: dict, fetcher: Fetcher, first_run: bool) -> int:
-    sent = 0
-    budget = int(cfg["max_messages_per_cycle"])
-    seen = state["seen"]
-
-    searches = list(cfg["searches"])
-    random.shuffle(searches)  # kein gleichbleibendes Abrufmuster
-
-    for search in searches:
-        name, url = search.get("name", "Suche"), search["url"]
-        text = fetcher.fetch_search(url)
-        if text is None:
-            continue
-        ads = extract_ads(text)
-        log.info("%s: %d Anzeigen", name, len(ads))
-
-        hits = [a for a in ads if a["id"] not in seen
-                and is_free(a, cfg) and matches_keywords(a, cfg)]
-        for ad in reversed(hits):
-            seen[ad["id"]] = time.time()
-            if first_run and not cfg["notify_on_first_run"]:
-                continue
-            if sent >= budget:
-                continue
-            try:
-                send(cfg, format_ad(ad, name))
-                sent += 1
-                time.sleep(1.2)
-            except Exception as e:
-                log.error("Senden fehlgeschlagen: %s", e)
-        for ad in ads:
-            seen.setdefault(ad["id"], time.time())
-    save_state(state)
-    return sent
-
-
-def main() -> None:
-    p = argparse.ArgumentParser(description="Willhaben Gratis-Moebel -> Telegram")
-    p.add_argument("--once", action="store_true", help="nur ein Durchlauf")
-    p.add_argument("--test-telegram", action="store_true", help="Testnachricht senden")
-    p.add_argument("--get-chat-id", action="store_true", help="Chat-ID aus getUpdates lesen")
-    p.add_argument("--status", action="store_true", help="Zustand anzeigen und beenden")
-    p.add_argument("--reset-block", action="store_true", help="Sperr-Backoff zuruecksetzen")
-    p.add_argument("-v", "--verbose", action="store_true")
-    args = p.parse_args()
-
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
-    cfg = load_config()
-    state = load_state()
-
-    if args.get_chat_id:
-        updates = tg_call(cfg, "getUpdates")
-        if not updates:
-            print("Keine Updates. Schreib deinem Bot in Telegram zuerst /start.")
-            return
-        for u in updates:
-            chat = (u.get("message") or u.get("channel_post") or {}).get("chat", {})
-            if chat:
-                print(f"chat_id = {chat.get('id')}   ({chat.get('type')}, "
-                      f"{chat.get('title') or chat.get('username')})")
-        return
-
-    if args.test_telegram:
-        send(cfg, "<b>Willhaben-Bot</b>\nVerbindung steht.")
-        print("Testnachricht gesendet.")
-        return
-
-    if args.reset_block:
-        state["meta"]["strikes"] = 0
-        state["meta"]["blocked_until"] = 0
-        save_state(state)
-        print("Backoff zurueckgesetzt.")
-        return
-
-    if args.status:
-        m = state["meta"]
-        bu = float(m.get("blocked_until", 0) or 0)
-        print(f"gemerkte Anzeigen : {len(state['seen'])}")
-        print(f"Browser-Identitaet: Index {m.get('ua_index')}")
-        print(f"Strikes           : {m.get('strikes', 0)}")
-        print(f"Sperre bis        : "
-              f"{datetime.fromtimestamp(bu).strftime('%d.%m. %H:%M') if bu > time.time() else 'keine'}")
-        return
-
-    fetcher = Fetcher(cfg, state)
-    first_run = not state["seen"]
-    if first_run:
-        log.info("Erster Durchlauf: Bestand wird nur eingelesen, gemeldet wird ab dem naechsten.")
-
-    base_interval = max(5, int(cfg["check_interval_minutes"])) * 60
-    jitter = float(cfg["jitter_percent"]) / 100.0
-    notified_block = False
-
-    while True:
-        now = time.time()
-        if fetcher.blocked_until > now:
-            wait = fetcher.blocked_until - now
-            if cfg["notify_on_block"] and not notified_block:
-                try:
-                    send(cfg, "<b>Willhaben-Bot pausiert</b>\nWillhaben hat Abrufe "
-                              f"abgewiesen. Naechster Versuch in {wait / 60:.0f} Minuten.")
-                    notified_block = True
-                except Exception:
-                    pass
-            log.warning("Noch gesperrt, warte %.0f Minuten", wait / 60)
-            if args.once:
-                return
-            time.sleep(min(wait, 900))
-            continue
-
-        if fetcher.in_quiet_hours():
-            log.info("Ruhezeit, kein Abruf")
-            if args.once:
-                return
-            time.sleep(1800)
-            continue
-
-        notified_block = False
-        try:
-            n = run_cycle(cfg, state, fetcher, first_run)
-            log.info("Durchlauf fertig: %d Nachrichten, %d IDs gemerkt", n, len(state["seen"]))
-        except Blocked as e:
-            log.error("Durchlauf abgebrochen: %s", e)
-            save_state(state)
-            if args.once:
-                return
-            continue
-        except Exception as e:
-            log.exception("Fehler im Durchlauf: %s", e)
-
-        first_run = False
-        if args.once:
-            return
-        sleep_for = base_interval * random.uniform(1 - jitter, 1 + jitter)
-        log.info("Naechster Check in %.0f Minuten", sleep_for / 60)
-        time.sleep(sleep_for)
-
-
-if __name__ == "__main__":
+def parse_ad(raw,now):
+    if str((raw.get('advertStatus') or {}).get('id','active'))!='active':
+        return None
+    attrs={e['name']:e['values'][0] for e in raw.get('attributes',{}).get('attribute',[]) if e.get('values') and e.get('name')}
+    aid=str(raw.get('id',''))
+    if not aid.isdigit() or str(attrs.get('DISPOSED','0'))!='0' or str(attrs.get('ISPRIVATE','1'))!='1':
+        return None
+    title=clean(attrs.get('HEADING') or raw.get('description'))
+    text=clean(attrs.get('BODY_DYN'),1000)
+    notes=norm(text)
+    if not title or FURNITURE.search(norm(title)) or UNSUITABLE.search(norm(title)) or DAMAGE.search(notes):
+        return None
+    cost=price(attrs.get('PRICE/AMOUNT'))
+    if cost is None:
+        cost=price(attrs.get('PRICE'))
+    if cost is None:
+        cost=price(attrs.get('PRICE_FOR_DISPLAY'))
+    if cost is None or 0<cost<=1:
+        return None
+    if cost==0 and not re.search('verschenk|gratis|kostenlos',norm(str(attrs.get('PRICE_FOR_DISPLAY',''))+' '+title)):
+        return None
+    url=listing_url(urljoin('https://www.willhaben.at/iad/',str(attrs.get('SEO_URL',''))))
+    if not url or not url.rstrip('/').endswith('-'+aid):
+        url='https://www.willhaben.at/iad/object?adId='+aid
+    code=clean(attrs.get('POSTCODE'),5)
+    loc=clean(' '.join([code,str(attrs.get('LOCATION') or attrs.get('DISTRICT') or '')]),65)
     try:
-        main()
-    except KeyboardInterrupt:
-        print("\nBeendet.")
+        posted=float(attrs.get('PUBLISHED',0))/1000
+        if not 0<posted<=now+86400:
+            return None
+    except (ValueError,TypeError):
+        return None
+    row=dict(id=aid,price=cost,title=title,location=loc,notes=text,stamp=posted,url=url,postcode=code,
+             category=str(attrs.get('categorytreeids','')).split(';')[-1],
+             seller=str(attrs.get('ORG_UUID') or attrs.get('ORGID') or ''))
+    _,risk,worn,recipe=classify(row)
+    if risk or (worn and not recipe):
+        return None
+    match=compact_key(title,notes)
+    if not match:
+        return None
+    key,query,priority=match
+    if not row['category']:
+        return None
+    if key.startswith(('switch','ps4','ps5','ps3')) and str(attrs.get('categorytreeids','')).startswith('2785;2830;'):
+        return None
+    condition='sealed' if re.search(r'\b(?:ungeoeffnet|versiegelt|sealed|ovp neu|neu ovp|unbenutzt|originalverpackt)\b',norm(title)+' '+notes) else 'used'
+    row.update(key=(row['category'],key,condition),query=query,priority=priority,repair=recipe if worn else None)
+    return row
+
+def extract_ads(body,now):
+    match=DATA.search(body)
+    if not match:
+        raise RuntimeError('Kein lesbares Suchergebnis')
+    data=json.loads(match[1])['props']['pageProps']['searchResult']
+    ads=data['advertSummaryList']['advertSummary']
+    rows={}
+    for raw in ads:
+        try:
+            row=parse_ad(raw,now)
+            if row:
+                rows[row['id']]=row
+        except (KeyError,AttributeError,TypeError,ValueError,IndexError):
+            continue
+    return list(rows.values()),len(ads)
+
+class Pause(Exception):
+    pass
+
+class Search:
+    def __init__(self,cfg):
+        self.session=requests.Session()
+        self.session.headers.update({'User-Agent':'Fundwert/1.1 (private marketplace search)'})
+        self.wait=cfg.get('pause_seconds',10)
+        self.last=0
+
+    def __call__(self,area,query,budget,now):
+        params={'sort':1,'rows':200}
+        if area:
+            params.update(areaId=area,PRICE_TO=int(budget))
+        if query:
+            params['keyword']=query
+        if self.last:
+            time.sleep(max(0,self.wait-(time.monotonic()-self.last)))
+        self.last=time.monotonic()
+        r=self.session.get(MARKET,params=params,timeout=22,allow_redirects=False)
+        if r.status_code in (403,429,503):
+            raise Pause('HTTP '+str(r.status_code))
+        r.raise_for_status()
+        return extract_ads(r.text,now)
+
+def assess(item,pool,rules):
+    if item['price']>rules['budget']:
+        return None
+    comparisons=[x for x in pool if x['id']!=item['id'] and not x['repair'] and x['price']>=5 and x['key']==item['key']]
+    if len(comparisons)<3:
+        return None
+    # Limit the effect of unrelated or intentionally inflated asking prices.
+    comparisons=sorted(comparisons,key=lambda x:x['price'])
+    mid=comparisons[len(comparisons)//2]['price']
+    comparisons=[x for x in comparisons if mid*.55<=x['price']<=mid*1.6]
+    base=evidence(item,{'ask':comparisons},rules)
+    if base['value'] is None or base['n']<(5 if item['price']>=300 else 3):
+        return None
+    if item['price']>=300 and not re.search(r'\d',item['key'][1]):
+        return None
+    if item['price']>=100 and base['value']>=2*item['price']:
+        return None
+    if (base['value']>=100 or (item['priority']>=4 and not item['repair'])) and item['price']<base['value']*.4:
+        return None
+    material,hours=item['repair'][1:3] if item['repair'] else (0,0)
+    result=calc(item['price'],base['value'],material,hours,rules)
+    if result['reason']:
+        return None
+    if base['n']<5 and result['cap']>=300:
+        result['cap']=calc(item['price'],base['value'],material,hours,{**rules,'budget':299.99})['cap']
+    return dict(item=item,metrics=result,n=base['n'])
+
+def eur(v):
+    return f'{v:.2f}'.replace('.',',').removesuffix(',00')+' €'
+
+def format_ad(deal):
+    r,b=deal['item'],deal['metrics']
+    text=['🟢 <b>Neuer Deal – '+html.escape(r['title'])+'</b>',
+          '📍 '+html.escape(r['location'] or 'Graz'),
+          '💰 Einkauf '+eur(r['price']),
+          '📈 Geschätzter Verkauf '+eur(b['sale']),
+          '🔥 Geschätzter Gewinn <b>'+eur(b['net'])+'</b>',
+          'Maximales Gebot '+eur(b['cap'])]
+    if r['repair']:
+        text.append('Aufbereitung · '+eur(b['material']+b['labour'])+' inklusive Arbeit')
+    text.extend(['<i>'+str(deal['n'])+' Vergleichsangebote · '+eur(b['expenses'])+' Kosten und Puffer berücksichtigt · vor Steuern</i>',
+                 '🔗 <a href="'+html.escape(r['url'],quote=True)+'">Direktlink zum Inserat</a>'])
+    return '\n'.join(text)
+
+def telegram(cfg,method,**payload):
+    token=(os.environ.get('WH_TG_TOKEN') or cfg.get('telegram_bot_token') or '').strip()
+    chat=str(os.environ.get('WH_TG_CHAT') or cfg.get('telegram_chat_id') or '').strip()
+    if not token or not chat:
+        raise RuntimeError('Telegram nicht konfiguriert')
+    try:
+        response=requests.post('https://api.telegram.org/bot'+token+'/'+method,
+            json={'chat_id':chat,**payload},timeout=18,allow_redirects=False)
+        data=response.json()
+        if response.status_code==200 and data.get('ok'):
+            target=data['result'] if method=='getChat' else data['result']['chat']
+            if target['type']=='private' and str(target['id'])==chat:
+                return
+    except Exception:
+        pass
+    raise RuntimeError('Telegram konnte den privaten Zielchat nicht bestätigen')
+
+def send(cfg,deal):
+    telegram(cfg,'sendMessage',text=format_ad(deal),parse_mode='HTML',link_preview_options={'is_disabled':True})
+
+def run_cycle(cfg,state,fetch,deliver,now,verbose=False):
+    rules=settings(cfg['rules'])
+    seen=state.setdefault('sent',{})
+    checked=state.setdefault('checked',{})
+    slot=int(state.get('round',0))
+    if state.get('pause_to',0)>now:
+        print('Abrufpause aktiv')
+        return
+    area=cfg['area']
+    topics=cfg['topics']
+    local={}
+    pool={}
+    groups=defaultdict(list)
+    def collect(region,term):
+        ads,count=fetch(region,term,rules['budget'],now)
+        print(('Region' if region else 'Vergleich')+f' · {count} Inserate, {len(ads)} erkennbare Produkte',flush=True)
+        for ad in ads:
+            if now-ad['stamp']>45*DAY:
+                continue
+            pool[ad['id']]=ad
+            if (region and ad['price']<=rules['budget'] and now-ad['stamp']<=rules['days']*DAY
+                and re.fullmatch(cfg['postcode_regex'],ad['postcode']) and stamp(ad['id']) not in seen):
+                local[ad['id']]=ad
+    collect(area,'')
+    collect(area,topics[slot%len(topics)])
+    state['round']=slot+1
+    for ad in local.values():
+        groups[ad['query']].append(ad)
+    choices=[q for q in groups if now-checked.get(stamp(q),0)>6*3600]
+    def rank(q):
+        g=groups[q]
+        return (max(i['priority'] for i in g)+min(3,len(g)-1),
+                max(i['stamp'] for i in g))
+    choices.sort(key=rank,reverse=True)
+    if verbose:
+        print('Auswahl',[(q[:45],len(groups[q])) for q in choices[:12]])
+    for q in choices[:cfg['comparisons_per_round']]:
+        collect(None,q)
+        checked[stamp(q)]=int(now)
+    by_key=defaultdict(list)
+    for ad in pool.values():
+        by_key[ad['key']].append(ad)
+    deals=[]
+    evaluated=0
+    for r in local.values():
+        comps=by_key[r['key']]
+        if len(comps)>=4:
+            evaluated+=1
+        d=assess(r,comps,rules)
+        if d:
+            deals.append(d)
+    deals.sort(key=lambda d:-d['metrics']['net'])
+    sent=0
+    for d in deals[:cfg['max_messages_per_cycle']]:
+        if sent and deliver:
+            time.sleep(1.2)
+        if verbose:
+            print(format_ad(d))
+        if deliver:
+            deliver(cfg,d)
+            seen[stamp(d['item']['id'])]=int(now)
+            sent+=1
+    state['sent']={k:v for k,v in seen.items() if v>=now-45*DAY}
+    state['checked']={k:v for k,v in checked.items() if v>=now-DAY}
+    print(f'Kandidaten {len(local)} · mit Vergleichsgruppe {evaluated} · Treffer {len(deals)} · zugestellt {sent}',flush=True)
+    return deals
+
+def main():
+    p=argparse.ArgumentParser(description='Willhaben-Deals für Telegram')
+    p.add_argument('--once',action='store_true')
+    p.add_argument('--dry-run',action='store_true',help='Ein Testlauf ohne Nachricht oder gespeicherten Zustand')
+    p.add_argument('--status',action='store_true')
+    p.add_argument('-v','--verbose',action='store_true')
+    args=p.parse_args()
+    # Reuse the existing destination. Legacy furniture searches and limits are never loaded.
+    cfg=json.loads((HERE/'deals.json').read_text('utf-8-sig'))
+    if CONFIG_PATH.is_file():
+        legacy=json.loads(CONFIG_PATH.read_text('utf-8-sig'))
+        for k in ('telegram_chat_id','telegram_bot_token'):
+            cfg[k]=legacy.get(k,'')
+    state=json.loads(STATE_PATH.read_text('utf-8-sig')) if STATE_PATH.is_file() else {}
+    state={k:state[k] for k in ('sent','checked','round','pause_to') if k in state}
+    if args.status:
+        print('Gemeldete Deals',len(state.get('sent',{})))
+        return
+    if not args.dry_run and not (os.environ.get('WH_TG_TOKEN') or cfg.get('telegram_bot_token')):
+        raise SystemExit('Bot-Zugang fehlt')
+    if not args.dry_run:
+        try:
+            telegram(cfg,'getChat')
+            print('Telegram · privater Zielchat bestätigt',flush=True)
+        except RuntimeError as err:
+            raise SystemExit(str(err)) from None
+    fetch=Search(cfg)
+    while True:
+        now=time.time()
+        if not args.dry_run and cfg['quiet_hours'][0]<=datetime.now().hour<cfg['quiet_hours'][1]:
+            if args.once:
+                return
+            time.sleep(600)
+            continue
+        try:
+            run_cycle(cfg,state,fetch,None if args.dry_run else send,now,args.verbose)
+        except Pause:
+            state['pause_to']=int(now+3600)
+            print('Suchdienst pausiert · eine Stunde Wartezeit')
+        except Exception as exc:
+            print('Fehler im Durchlauf · '+type(exc).__name__,file=sys.stderr)
+            if isinstance(exc,RuntimeError):
+                print(str(exc)[:80],file=sys.stderr)
+            if args.once or args.dry_run:
+                raise SystemExit(1) from None
+        finally:
+            if not args.dry_run:
+                temp=STATE_PATH.with_suffix('.tmp')
+                temp.write_text(json.dumps(state,sort_keys=True,indent=2)+'\n','utf8')
+                temp.replace(STATE_PATH)
+        if args.once or args.dry_run:
+            return
+        time.sleep(cfg['check_interval_minutes']*60)
+
+if __name__=='__main__':
+    main()
