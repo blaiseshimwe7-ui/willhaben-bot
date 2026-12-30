@@ -5844,11 +5844,11 @@
 "strikes": 0,
 "blocked_until": 0,
 "last_run": {
-"at": 1798661533,
+"at": 1798662742,
 "searches": 2,
 "inspected": 53,
-"matched": 1,
-"sent": 1,
+"matched": 0,
+"sent": 0,
 "failed": 0
 }
 }
