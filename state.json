@@ -5939,11 +5939,11 @@
 "strikes": 0,
 "blocked_until": 0,
 "last_run": {
-"at": 1798720662,
+"at": 1798721887,
 "searches": 2,
 "inspected": 49,
-"matched": 1,
-"sent": 1,
+"matched": 0,
+"sent": 0,
 "failed": 0
 }
 }
